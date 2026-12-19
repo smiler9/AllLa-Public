@@ -261,4 +261,200 @@ final class WorkspaceTests: XCTestCase {
     XCTAssertEqual(first, second)
     XCTAssertTrue(first.contains("danger-full-access"))
   }
+  func testEncryptedTransferRejectsWrongPasswordAndDoesNotExposePassword() throws {
+    let handoff = ConversationHandoff(id: UUID().uuidString, title: "Selected", folderHint: "Project", summary: "Manual note")
+    let transfer = TransferWorkspace(groups: [.init(name: "Group", projects: [.init(name: "Project", folderHint: "Project", handoffs: [handoff])])])
+    let data = try EncryptedTransfer.seal(transfer, password: "passphrase", salt: Data(repeating: 7, count: 16))
+    XCTAssertFalse(String(decoding: data, as: UTF8.self).contains("passphrase"))
+    XCTAssertEqual(try EncryptedTransfer.open(data, password: "passphrase"), transfer)
+    XCTAssertThrowsError(try EncryptedTransfer.open(data, password: "wrong"))
+    XCTAssertThrowsError(try EncryptedTransfer.open(Data("damaged".utf8), password: "passphrase"))
+  }
+  func testOlderWorkspaceAndPreferencesDecodeWithNewDefaults() throws {
+    let oldProject = Data("{\"id\":\"00000000-0000-4000-8000-000000000099\",\"name\":\"Old\"}".utf8)
+    XCTAssertEqual(try JSONDecoder().decode(Project.self, from: oldProject).handoffs, [])
+    let oldPreferences = Data("{\"appearance\":\"dark\",\"fontSize\":16,\"profiles\":[]}".utf8)
+    XCTAssertFalse(try JSONDecoder().decode(PublicPreferences.self, from: oldPreferences).onboardingComplete)
+  }
+  func testTransferReconnectRequiresExistingDirectChild() async throws {
+    let root = try folder(); let storeRoot = try folder(); let child = root.appendingPathComponent("child")
+    try FileManager.default.createDirectory(at: child, withIntermediateDirectories: true)
+    try await MainActor.run {
+      let store = WorkspaceStore(root: storeRoot)
+      let incoming = TransferWorkspace(groups: [.init(name: "Imported", projects: [.init(name: "Child", folderHint: "child", handoffs: []), .init(name: "Escape", folderHint: "../bad", handoffs: [])])])
+      try store.mergeTransfer(incoming, reconnectingUnder: root)
+      let projects = try XCTUnwrap(store.groups.first?.projects)
+      XCTAssertEqual(projects.first(where: { $0.name == "Child" })?.folder, child.path)
+      XCTAssertNil(projects.first(where: { $0.name == "Escape" })?.folder)
+    }
+  }
+  func testFirstRunConversationImportUsesOnlyCheckedMetadataAndSuggestsPathGroups() async throws {
+    let root = try folder()
+    let dbURL = try sampleDatabase(in: root)
+    try await MainActor.run {
+      let store = WorkspaceStore(root: root.appendingPathComponent("workspace"), database: dbURL)
+      // Reading the list is metadata-only and does not create a project or opt in project history.
+      let choices = store.availableCodexConversations()
+      XCTAssertEqual(choices.count, 2)
+      XCTAssertTrue(store.groups.isEmpty)
+      XCTAssertFalse(store.historyConsent)
+      let chosen = try XCTUnwrap(choices.first { $0.title == "wanted" })
+      store.importConversations([chosen])
+      let project = try XCTUnwrap(store.project)
+      XCTAssertEqual(project.name, "Docs")
+      XCTAssertEqual(project.folder, "/tmp/Example/Docs")
+      XCTAssertEqual(project.handoffs.map(\.id), [chosen.id])
+      XCTAssertEqual(project.handoffs.first?.title, "wanted")
+      XCTAssertFalse(store.historyConsent)
+      store.importConversations([chosen])
+      XCTAssertEqual(store.groups.flatMap(\.projects).count, 1)
+    }
+  }
+  func testReadAllSkipsArchivedAndInvalidConversationIDs() throws {
+    let root = try folder()
+    let dbURL = try sampleDatabase(in: root)
+    let rows = CodexHistory.readAll(dbURL: dbURL)
+    XCTAssertEqual(rows.count, 2)
+    XCTAssertTrue(rows.allSatisfy { $0.folder.hasPrefix("/") })
+    XCTAssertFalse(rows.contains { $0.title == "archive" || $0.title == "bad" })
+  }
+  func testTransferKeepsUnassignedAndDoesNotCollapseSameNamedDifferentFolders() async throws {
+    let root = try folder(); let storeRoot = try folder(); let other = root.appendingPathComponent("Other")
+    try FileManager.default.createDirectory(at: other, withIntermediateDirectories: true)
+    try await MainActor.run {
+      let store = WorkspaceStore(root: storeRoot)
+      store.addGroup("Group")
+      let group = try XCTUnwrap(store.groups.first?.id)
+      store.addProject("Same", group: group)
+      store.setFolder(URL(fileURLWithPath: "/tmp/One"))
+      store.setProfile(try XCTUnwrap(store.profiles.first?.id))
+      let incoming = TransferWorkspace(groups: [.init(name: "Group", projects: [.init(name: "Same", folderHint: "Other", handoffs: [])])])
+      try store.mergeTransfer(incoming, reconnectingUnder: root)
+      let projects = try XCTUnwrap(store.groups.first?.projects)
+      XCTAssertEqual(projects.count, 2)
+      XCTAssertEqual(projects.first(where: { $0.folder == other.path })?.profileID, nil)
+      store.remove(group)
+      XCTAssertTrue(store.transferData().groups.contains { $0.unassigned })
+    }
+  }
+  func testImportedConversationDoesNotJoinDedicatedProjectAndRequiresFreshLocalConsentToResume() async throws {
+    let root = try folder(); let db = try sampleDatabase(in: root)
+    try await MainActor.run {
+      let store = WorkspaceStore(root: root.appendingPathComponent("workspace"), database: db)
+      let row = try XCTUnwrap(store.availableCodexConversations().first { $0.title == "wanted" })
+      store.addGroup("Example")
+      let group = try XCTUnwrap(store.groups.first?.id)
+      store.addProject("Docs", group: group)
+      store.setFolder(URL(fileURLWithPath: row.folder))
+      store.setProfile(try XCTUnwrap(store.profiles.first?.id))
+      store.importConversations([row])
+      let imported = try XCTUnwrap(store.project)
+      XCTAssertNil(imported.profileID)
+      XCTAssertNotEqual(imported.id, store.groups.first?.projects.first?.id)
+      let handoff = try XCTUnwrap(imported.handoffs.first)
+      XCTAssertNil(store.resumableConversation(handoff, for: imported))
+      store.historyConsent = true
+      XCTAssertEqual(store.resumableConversation(handoff, for: imported)?.id, row.id)
+    }
+  }
+
+  func testTransferUsesStableProjectIDsAndRestoresSettingsOnlyWithoutProfiles() async throws {
+    let root = try folder()
+    let first = UUID(), second = UUID()
+    let transfer = TransferWorkspace(
+      groups: [.init(name: "Group", projects: [
+        .init(id: first, name: "Same", folderHint: "one", handoffs: []),
+        .init(id: second, name: "Same", folderHint: "two", handoffs: [])
+      ])],
+      settings: .init(appearance: .dark, fontSize: 17, organizations: [
+        .init(name: "Team", members: [.init(name: "Member", role: .member, projectIDs: [second])])
+      ]))
+    try await MainActor.run {
+      let store = WorkspaceStore(root: root)
+      try store.mergeTransfer(transfer)
+      let projects = store.groups[0].projects
+      XCTAssertEqual(projects.count, 2)
+      let member = try XCTUnwrap(store.organizations.first?.members.first)
+      XCTAssertEqual(member.projectIDs.count, 1)
+      XCTAssertEqual(store.project(member.projectIDs[0])?.folder, nil)
+      XCTAssertEqual(store.project(member.projectIDs[0])?.name, "Same")
+      XCTAssertEqual(store.preferences.appearance, .dark)
+      XCTAssertEqual(store.preferences.fontSize, 17)
+      XCTAssertNil(member.profileID)
+      let settingsOnly = TransferWorkspace(groups: [], settings: .init(appearance: .light, fontSize: 18, organizations: []))
+      try store.mergeTransfer(settingsOnly)
+      XCTAssertEqual(store.preferences.appearance, .light)
+      XCTAssertEqual(store.groups[0].projects.count, 2)
+    }
+  }
+
+  func testTransferRejectsUnsafeLimitsBeforeWorkspaceChanges() async throws {
+    let root = try folder()
+    let invalid = TransferWorkspace(groups: [.init(name: String(repeating: "x", count: 2_001), projects: [])])
+    XCTAssertThrowsError(try EncryptedTransfer.validate(invalid))
+    try await MainActor.run {
+      let store = WorkspaceStore(root: root)
+      XCTAssertThrowsError(try store.mergeTransfer(invalid))
+      XCTAssertTrue(store.groups.isEmpty)
+    }
+    XCTAssertThrowsError(try EncryptedTransfer.open(Data(repeating: 1, count: 10 * 1024 * 1024 + 1), password: "x"))
+  }
+
+  func testSecondTransferReplacementFailureRestoresBothOriginalFilesAndMemory() async throws {
+    let root = try folder()
+    try await MainActor.run {
+      let seed = WorkspaceStore(root: root)
+      seed.addGroup("Saved")
+      seed.updatePreferences(appearance: .light)
+      let workspaceBefore = try Data(contentsOf: root.appendingPathComponent("workspace.json"))
+      let preferencesBefore = try Data(contentsOf: root.appendingPathComponent("preferences.json"))
+      var replacements = 0
+      let store = WorkspaceStore(root: root, replacer: { stage, destination in
+        replacements += 1
+        if replacements == 2 { throw CocoaError(.fileWriteUnknown) }
+        if FileManager.default.fileExists(atPath: destination.path) { _ = try FileManager.default.replaceItemAt(destination, withItemAt: stage) }
+        else { try FileManager.default.moveItem(at: stage, to: destination) }
+      })
+      let transfer = TransferWorkspace(groups: [.init(name: "Incoming", projects: [])], settings: .init(appearance: .dark, fontSize: 17, organizations: []))
+      XCTAssertThrowsError(try store.mergeTransfer(transfer))
+      XCTAssertEqual(store.groups.map(\.name), ["Saved"])
+      XCTAssertEqual(store.preferences.appearance, .light)
+      XCTAssertEqual(try Data(contentsOf: root.appendingPathComponent("workspace.json")), workspaceBefore)
+      XCTAssertEqual(try Data(contentsOf: root.appendingPathComponent("preferences.json")), preferencesBefore)
+    }
+  }
+
+  func testOrganizationAndMemberCRUDKeepsReusableMemberSession() async throws {
+    let root = try folder()
+    await MainActor.run {
+      let store = WorkspaceStore(root: root)
+      store.addGroup("G"); let group = store.groups[0].id; store.addProject("P", group: group)
+      let project = store.groups[0].projects[0].id
+      store.addOrganization("Org"); let org = store.organizations[0].id
+      store.addMember("Before", role: .member, organization: org, project: project, profileID: nil)
+      let member = store.organizations[0].members[0].id
+      let session = store.memberSession(member)
+      store.updateMember(member, name: "After", role: .pl, project: project, profileID: nil)
+      store.updateOrganization(org, name: "Renamed")
+      XCTAssertTrue(session === store.memberSession(member))
+      XCTAssertEqual(store.member(member)?.name, "After")
+      XCTAssertEqual(store.member(member)?.role, .pl)
+      XCTAssertEqual(store.organizations[0].name, "Renamed")
+      store.removeMember(member)
+      XCTAssertNil(store.member(member))
+    }
+  }
+
+  func testHandoffResumeRequiresConsentAndFreshMatchingDatabaseRow() async throws {
+    let root = try folder(); let db = try sampleDatabase(in: root)
+    try await MainActor.run {
+      let store = WorkspaceStore(root: root.appendingPathComponent("workspace"), database: db)
+      store.addGroup("G"); store.addProject("P", group: store.groups[0].id)
+      let project = try XCTUnwrap(store.project)
+      let handoff = ConversationHandoff(id: UUID().uuidString, title: "missing", folderHint: "P")
+      XCTAssertNotNil(store.handoffResumeReason(handoff, for: project))
+      store.historyConsent = true
+      XCTAssertNotNil(store.handoffResumeReason(handoff, for: project))
+    }
+  }
 }
