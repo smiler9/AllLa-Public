@@ -107,14 +107,15 @@ struct MainView: View {
             mint.opacity(0.1), in: RoundedRectangle(cornerRadius: 5)).fixedSize()
           Spacer(minLength: 0)
         }.fixedSize(horizontal: false, vertical: true)
-        HStack(spacing: 12) {
+        HStack(spacing: 6) {
         Button { showingSettings = true } label: { Image(systemName: "gearshape") }
           .help(label("설정", "Settings"))
         Button { showingAgyHelp = true } label: { Image(systemName: "questionmark.circle") }
           .help(label("agy 로그인 안내", "agy sign-in help"))
-        Button { showingWelcome = true } label: { Label(label("시작", "Start"), systemImage: "arrow.right.circle") }
+        Button { showingWelcome = true } label: { Text(label("시작 및 가져오기", "Setup & Import")).lineLimit(1).fixedSize() }
           .accessibilityLabel(label("시작 및 가져오기 다시 열기", "Reopen setup and import"))
           .help(label("시작 및 가져오기", "Start and import"))
+          .controlSize(.small).fixedSize()
         Button {
           newGroup()
         } label: {
