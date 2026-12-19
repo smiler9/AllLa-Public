@@ -1,0 +1,5 @@
+.build/
+.DS_Store
+*.xcuserstate
+Sources/SwiftTerm/SwiftTermBuildInfo.swift
+Sources/SwiftTerm/SwiftTermTerminfo.swift
