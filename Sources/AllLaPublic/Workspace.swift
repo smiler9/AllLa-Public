@@ -99,17 +99,20 @@ struct MainView: View {
   }
   private var sidebar: some View {
     VStack(alignment: .leading, spacing: 18) {
-      HStack {
-        Image(systemName: "terminal.fill").foregroundStyle(mint).font(.title)
-        Text("All La").font(.title.bold())
-        Text("PUBLIC").font(.caption.bold()).foregroundStyle(mint).padding(5).background(
-          mint.opacity(0.1), in: RoundedRectangle(cornerRadius: 5))
-        Spacer()
+      VStack(alignment: .leading, spacing: 10) {
+        HStack(spacing: 8) {
+          Image(systemName: "terminal.fill").foregroundStyle(mint).font(.title)
+          Text("All La").font(.title.bold()).fixedSize(horizontal: true, vertical: false)
+          Text("PUBLIC").font(.caption.bold()).foregroundStyle(mint).padding(.horizontal, 5).padding(.vertical, 4).background(
+            mint.opacity(0.1), in: RoundedRectangle(cornerRadius: 5)).fixedSize()
+          Spacer(minLength: 0)
+        }.fixedSize(horizontal: false, vertical: true)
+        HStack(spacing: 12) {
         Button { showingSettings = true } label: { Image(systemName: "gearshape") }
           .help(label("설정", "Settings"))
         Button { showingAgyHelp = true } label: { Image(systemName: "questionmark.circle") }
           .help(label("agy 로그인 안내", "agy sign-in help"))
-        Button { showingWelcome = true } label: { Image(systemName: "arrow.right.circle") }
+        Button { showingWelcome = true } label: { Label(label("시작", "Start"), systemImage: "arrow.right.circle") }
           .accessibilityLabel(label("시작 및 가져오기 다시 열기", "Reopen setup and import"))
           .help(label("시작 및 가져오기", "Start and import"))
         Button {
@@ -117,6 +120,8 @@ struct MainView: View {
         } label: {
           Image(systemName: "plus").font(.headline)
         }.help(label("새 그룹", "New Group"))
+        Spacer(minLength: 0)
+        }
       }
       Divider()
       ScrollView {
